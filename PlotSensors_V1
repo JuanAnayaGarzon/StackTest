@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+import subprocess
+import time
+import re
+import sys
+from datetime import datetime
+from collections import defaultdict, deque
+
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+
+# --- Configuration ----------------------------------------------------------
+
+I2C_BUS = "1"  # Raspberry Pi typically uses bus 1
+
+# label, address, settle_delay_after_cmd
+SENSORS = [
+    ("pH_FCN",  0x63, 1.3),
+    ("pH_NDI",  0x69, 1.3),
+    ("ORP_FCN", 0x62, 1.3),
+    ("ORP_NDI", 0x6A, 1.3),
+    ("RTD_FCN", 0x66, 1.0),
+    ("RTD_NDI", 0x6B, 1.0),
+]
+
+# Polling/plot settings
+POLL_PERIOD_SEC = 2.0          # how often to take a new reading (seconds)
+HISTORY_SECONDS = 10 * 60      # how much data to keep in RAM for plotting
+LOG_TO_CSV = "readings.csv"    # set to None to disable CSV logging
+
+# ---------------------------------------------------------------------------
+
+num_re = re.compile(r'[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?')
+
+def run_cmd(cmd):
+    """Run a shell command and return stdout as text. Raises CalledProcessError on failure."""
+    return subprocess.check_output(cmd, text=True)
+
+def i2c_write(addr, byte):
+    """Send a single byte to device (e.g., 0x52 to trigger a reading)."""
+    cmd = ["sudo", "i2ctransfer", "-y", I2C_BUS, f"w1@0x{addr:02X}", f"0x{byte:02X}"]
+    run_cmd(cmd)
+
+def i2c_read_hex_32(addr):
+    """Read 32 bytes; return raw hex output string from i2ctransfer."""
+    cmd = ["sudo", "i2ctransfer", "-y", I2C_BUS, f"r32@0x{addr:02X}"]
+    return run_cmd(cmd).strip()
+
+def hex_dump_to_ascii(hex_dump):
+    """
+    Convert i2ctransfer's '0x.. 0x..' output into ASCII, skipping 0x00 bytes.
+    Returns a string; non-zero bytes are interpreted as characters.
+    """
+    # Some versions just print: 0x48 0x65 ...
+    # Others may prepend nothing; robustly split on whitespace and parse 0x..
+    chars = []
+    for tok in hex_dump.split():
+        tok = tok.strip().lower().rstrip(",")  # just in case
+        if tok.startswith("0x") and len(tok) >= 3:
+            h = tok[2:]
+        else:
+            # Fall back: if token looks like hex, accept; else skip
+            h = tok if all(c in "0123456789abcdef" for c in tok) else None
+        if not h:
+            continue
+        if h == "00":
+            continue
+        try:
+            val = int(h, 16)
+            chars.append(chr(val))
+        except ValueError:
+            pass
+    return "".join(chars)
+
+def extract_first_number(text):
+    """Return the first float found in text, or None."""
+    m = num_re.search(text)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return None
+
+def read_sensor(label, addr, settle_delay):
+    """
+    Trigger reading (0x52), wait, read 32 bytes, decode to ASCII,
+    and extract first numeric value.
+    Returns (value, raw_ascii).
+    """
+    try:
+        i2c_write(addr, 0x52)
+        time.sleep(settle_delay)
+        dump = i2c_read_hex_32(addr)
+        ascii_text = hex_dump_to_ascii(dump)
+        value = extract_first_number(ascii_text)
+        return value, ascii_text
+    except subprocess.CalledProcessError as e:
+        return None, f"ERR: {e}"
+    except Exception as e:
+        return None, f"ERR: {e}"
+
+# Prepare storage for plotting
+maxlen = int(HISTORY_SECONDS / POLL_PERIOD_SEC)
+history_time = deque(maxlen=maxlen)
+history = {lbl: deque(maxlen=maxlen) for (lbl, _, _) in SENSORS}
+
+# Optional CSV logging
+if LOG_TO_CSV:
+    try:
+        # create file with header if empty
+        with open(LOG_TO_CSV, "a") as f:
+            if f.tell() == 0:
+                headers = ["timestamp"] + [lbl for (lbl, _, _) in SENSORS]
+                f.write(",".join(headers) + "\n")
+    except Exception as e:
+        print(f"Warning: couldn't open log file {LOG_TO_CSV}: {e}", file=sys.stderr)
+
+# Set up plot: three subplots (pH, ORP, RTD)
+plt.style.use("default")
+fig, axes = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
+fig.suptitle("Live I²C Sensor Readings")
+
+groups = {
+    "pH":  (axes[0], ["pH_FCN", "pH_NDI"], "pH"),
+    "ORP": (axes[1], ["ORP_FCN", "ORP_NDI"], "mV"),
+    "RTD": (axes[2], ["RTD_FCN", "RTD_NDI"], "°C"),
+}
+
+lines = {}
+for name, (ax, labels, unit) in groups.items():
+    ax.set_ylabel(f"{name} ({unit})")
+    ax.grid(True, alpha=0.3)
+    for lbl in labels:
+        (line,) = ax.plot([], [], label=lbl, linewidth=2)
+        lines[lbl] = line
+    ax.legend(loc="upper left")
+
+axes[-1].set_xlabel("Time (HH:MM:SS)")
+
+last_poll = 0.0
+
+def poll_once():
+    """Poll all sensors and update history + CSV."""
+    ts = datetime.now()
+    values_for_csv = {lbl: "" for (lbl, _, _) in SENSORS}
+
+    for (lbl, addr, delay) in SENSORS:
+        val, ascii_text = read_sensor(lbl, addr, delay)
+        history[lbl].append(val)
+        values_for_csv[lbl] = ("" if val is None else f"{val}")
+        # Also print to console so you can see raw replies
+        print(f"{ts:%H:%M:%S} {lbl:8s} -> {ascii_text!r}  parsed={val}")
+
+    history_time.append(ts)
+
+    if LOG_TO_CSV:
+        try:
+            with open(LOG_TO_CSV, "a") as f:
+                row = [ts.isoformat()] + [values_for_csv[lbl] for (lbl, _, _) in SENSORS]
+                f.write(",".join(row) + "\n")
+        except Exception as e:
+            print(f"Warning: log write failed: {e}", file=sys.stderr)
+
+def animate(_frame):
+    global last_poll
+    now = time.time()
+    if now - last_poll >= POLL_PERIOD_SEC or not history_time:
+        poll_once()
+        last_poll = now
+
+    # Update all line objects
+    if not history_time:
+        return list(lines.values())
+
+    x = [t.strftime("%H:%M:%S") for t in history_time]
+
+    for lbl, line in lines.items():
+        y = list(history[lbl])
+        line.set_data(x, y)
+
+    # Adjust x/ys
+    for ax in axes:
+        ax.relim()
+        ax.autoscale_view()
+
+        # Show the last ~N ticks to avoid clutter
+        ax.set_xticks(x[::max(1, len(x)//8)])
+
+    return list(lines.values())
+
+ani = FuncAnimation(fig, animate, interval=500, blit=False)
+plt.tight_layout()
+plt.subplots_adjust(top=0.92)
+plt.show()
